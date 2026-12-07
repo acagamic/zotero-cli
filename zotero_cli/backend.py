@@ -1,4 +1,5 @@
 import codecs
+import hashlib
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ import pypandoc
 import requests
 from pathlib import Path
 from pyzotero.zotero import Zotero
-from rauth import OAuth1Service
+
 
 from zotero_cli.common import APP_NAME, Item, load_config
 from zotero_cli.index import SearchIndex
@@ -37,8 +38,10 @@ from io import open
 
 IS_PY3 = sys.version_info > (2,)
 TEMP_DIR = Path(tempfile.mkdtemp(prefix='zotcli'))
+MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024
 DATA_PAT = re.compile(
-    r'<div class="zotcli-note">.*<p .*title="([A-Za-z0-9+/=\n ]+)">.*</div>',
+    r'<div class="zotcli-note">.*?<p .*?title="([A-Za-z0-9+/=\n ]+)">.*?</div>',
     flags=re.DOTALL | re.MULTILINE)
 CITEKEY_PAT = re.compile(r'^bibtex: (.*)$', flags=re.MULTILINE)
 DATA_TMPL = """
@@ -51,12 +54,7 @@ DATA_TMPL = """
         </p>
     </div>
 """
-CLIENT_KEY = 'c7d12bbd2c829823ddbc'
-CLIENT_SECRET = 'c1ffe13aaeaa59ebf293'
-REQUEST_TOKEN_URL = 'https://www.zotero.org/oauth/request'
-AUTH_URL = 'https://www.zotero.org/oauth/authorize'
-ACCESS_TOKEN_URL = 'https://www.zotero.org/oauth/access'
-BASE_URL = 'https://api.zotero.org'
+
 
 
 def encode_blob(data):
@@ -89,41 +87,11 @@ def decode_blob(blob_data):
 
 class ZoteroBackend(object):
     @staticmethod
-    def create_api_key():
-        """ Interactively create a new API key via Zotero's OAuth API.
+    def validate_webdav_url(url):
+        parsed = urlparse.urlsplit(url)
+        if parsed.scheme.lower() != 'https' or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError('WebDAV URL must use HTTPS and must not contain credentials.')
 
-        Requires the user to enter a verification key displayed in the browser.
-
-        :returns:   API key and the user's library ID
-        """
-        auth = OAuth1Service(
-            name='zotero',
-            consumer_key=CLIENT_KEY,
-            consumer_secret=CLIENT_SECRET,
-            request_token_url=REQUEST_TOKEN_URL,
-            access_token_url=ACCESS_TOKEN_URL,
-            authorize_url=AUTH_URL,
-            base_url=BASE_URL)
-        token, secret = auth.get_request_token(
-            params={'oauth_callback': 'oob'})
-        auth_url = auth.get_authorize_url(token)
-        auth_url += '&' + urlencode({
-            'name': 'zotero-cli',
-            'library_access': 1,
-            'notes_access': 1,
-            'write_access': 1,
-            'all_groups': 'read'})
-        click.echo("Opening {} in browser, please confirm.".format(auth_url))
-        click.launch(auth_url)
-        verification = click.prompt("Enter verification code")
-        token_resp = auth.get_raw_access_token(
-            token, secret, method='POST',
-            data={'oauth_verifier': verification})
-        if not token_resp:
-            logging.debug(token_resp.content)
-            click.fail("Error during API key generation.")
-        access = urlparse.parse_qs(token_resp.text)
-        return access['oauth_token'][0], access['userID'][0]
 
     def __init__(self, api_key=None, library_id=None, library_type='user',
                  autosync=False):
@@ -139,7 +107,6 @@ class ZoteroBackend(object):
         :param library_type: Type of the library, can be 'user' or 'group'
         """
         self._logger = logging.getLogger()
-        idx_path = os.path.join(click.get_app_dir(APP_NAME), 'index.sqlite')
         self.config = load_config()
         self.note_format = self.config['zotcli.note_format']
         self.storage_dir = self.config.get('zotcli.storage_dir')
@@ -151,6 +118,8 @@ class ZoteroBackend(object):
             raise ValueError(
                 "Please set your API key and library ID by running "
                 "`zotcli configure` or pass them as command-line options.")
+        identity = hashlib.sha256(('{}:{}'.format(library_type, library_id)).encode('utf-8')).hexdigest()
+        idx_path = os.path.join(click.get_app_dir(APP_NAME), 'index-{}.sqlite'.format(identity))
         self._zot = Zotero(library_id=library_id, api_key=api_key,
                            library_type=library_type)
         self._index = SearchIndex(idx_path)
@@ -164,7 +133,7 @@ class ZoteroBackend(object):
 
     def synchronize(self):
         """ Update the local index to the latest library version. """
-        new_items = tuple(self.items(since=self._index.library_version))
+        new_items = tuple(self.items(since=0))
         version = int(self._zot.request.headers.get('last-modified-version'))
         self._index.index(new_items, version)
         return len(new_items)
@@ -241,35 +210,89 @@ class ZoteroBackend(object):
             for att in attachments:
                 if not att['data']['linkMode'].startswith("imported"):
                     continue
-                fpath = os.path.join(self.storage_dir, att['key'],
-                                     att['data']['filename'])
-                if not os.path.exists(fpath):
+                key, filename = self.validate_attachment(att)
+                storage = Path(self.storage_dir).resolve()
+                root = (storage / key).resolve()
+                fpath = (root / filename).resolve()
+                if root.parent != storage or fpath.parent != root or not fpath.is_file():
                     continue
-                att['data']['path'] = fpath
+                att['data']['path'] = str(fpath)
         return attachments
+
+    @staticmethod
+    def validate_attachment(attachment):
+        filename = attachment['data']['filename']
+        key = attachment['key']
+        if not filename or filename in ('.', '..') or os.path.basename(filename) != filename or '\\' in filename:
+            raise ValueError('Invalid attachment filename')
+        if not re.fullmatch(r'[A-Z0-9]{8}', key):
+            raise ValueError('Invalid attachment key')
+        return key, filename
 
     def get_attachment_path(self, attachment):
         if not attachment['data']['linkMode'].startswith("imported"):
             raise ValueError(
                 "Attachment is not stored on server, cannot download!")
+        key, filename = self.validate_attachment(attachment)
         storage_method = self.config['zotcli.sync_method']
         if storage_method == 'local':
-            return Path(attachment['data']['path'])
-        out_path = TEMP_DIR/attachment['data']['filename']
+            storage = Path(self.storage_dir).resolve()
+            root = (storage / key).resolve()
+            path = (root / filename).resolve()
+            if root.parent != storage or path.parent != root or not path.is_file():
+                raise ValueError('Invalid local attachment path')
+            return path
+        attachment_dir = TEMP_DIR/attachment['key']
+        attachment_dir.mkdir(mode=0o700, exist_ok=True)
+        out_path = attachment_dir/filename
         if out_path.exists():
             return out_path
         if storage_method == 'zotero':
-            self._zot.dump(attachment['key'], path=unicode(TEMP_DIR))
+            self._zot.dump(attachment['key'], filename=filename, path=str(attachment_dir))
+            if not out_path.is_file():
+                raise ValueError('Downloaded attachment is unavailable; snapshots are not supported')
             return out_path
         elif storage_method == 'webdav':
             user = self.config['zotcli.webdav_user']
             password = self.config['zotcli.webdav_pass']
             location = self.config['zotcli.webdav_path']
+            self.validate_webdav_url(location)
             zip_url = "{}/zotero/{}.zip".format(
                 location, attachment['key'])
-            resp = requests.get(zip_url, auth=(user, password))
-            zf = zipfile.ZipFile(StringIO(resp.content))
-            zf.extractall(str(TEMP_DIR))
+            with requests.get(zip_url, auth=(user, password), timeout=30, allow_redirects=False, stream=True) as resp:
+                if 300 <= resp.status_code < 400:
+                    raise ValueError('WebDAV redirects are not allowed')
+                resp.raise_for_status()
+                with tempfile.TemporaryFile(dir=attachment_dir) as archive:
+                    size = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        size += len(chunk)
+                        if size > MAX_ARCHIVE_BYTES:
+                            raise ValueError('WebDAV download exceeds size limit')
+                        archive.write(chunk)
+                    archive.seek(0)
+                    with zipfile.ZipFile(archive) as zf:
+                        matches = [item for item in zf.infolist() if item.filename == filename]
+                        if len(matches) != 1 or matches[0].file_size > MAX_ATTACHMENT_BYTES:
+                            raise ValueError('Invalid or oversized WebDAV attachment')
+                        fd, tmp = tempfile.mkstemp(dir=attachment_dir, prefix='.download-')
+                        try:
+                            with os.fdopen(fd, 'wb') as target, zf.open(matches[0]) as source:
+                                remaining = MAX_ATTACHMENT_BYTES
+                                while True:
+                                    chunk = source.read(min(65536, remaining + 1))
+                                    if not chunk:
+                                        break
+                                    remaining -= len(chunk)
+                                    if remaining < 0:
+                                        raise ValueError('WebDAV attachment exceeds size limit')
+                                    target.write(chunk)
+                            os.replace(tmp, out_path)
+                        finally:
+                            if os.path.exists(tmp):
+                                os.unlink(tmp)
+        else:
+            raise ValueError('Unsupported attachment storage method')
         return out_path
 
     def _make_note(self, note_data):
@@ -283,31 +306,19 @@ class ZoteroBackend(object):
         :param note_version:    Library version the note was last edited
         :returns:               Dictionary with markup, format and version
         """
-        data = None
         note_html = note_data['data']['note']
         note_version = note_data['version']
         if "title=\"b'" in note_html:
             # Fix for badly formatted notes from an earlier version (see #26)
             note_html = re.sub(r'title="b\'(.*?)\'"', r'title="\1"', note_html)
             note_html = note_html.replace("\\n", "")
-        blobs = DATA_PAT.findall(note_html)
-        # Previously edited with zotcli
-        if blobs:
-            data = decode_blob(blobs[0])
-            if 'version' not in data:
-                data['version'] = note_version
-            note_html = DATA_PAT.sub("", note_html)
-        # Not previously edited with zotcli or updated from the Zotero UI
-        if not data or data['version'] < note_version:
-            if data and data['version'] < note_version:
-                self._logger.info("Note changed on server, reloading markup.")
-            note_format = data['format'] if data else self.note_format
-            data = {
-                'format': note_format,
-                'text': pypandoc.convert(
-                    note_html, note_format, format='html'),
-                'version': note_version}
-        return data
+        # Visible server HTML is authoritative. Embedded legacy text may be stale.
+        note_html = DATA_PAT.sub('', note_html)
+        return {
+            'format': self.note_format,
+            'text': pypandoc.convert_text(note_html, self.note_format, format='html'),
+            'version': note_version,
+        }
 
     def _make_note_html(self, note_data):
         """ Converts the note's text to HTML and adds a dummy element that
@@ -318,7 +329,7 @@ class ZoteroBackend(object):
         """
         extra_data = DATA_TMPL.format(
             data=encode_blob(note_data).decode('utf8'))
-        html = pypandoc.convert(note_data['text'], 'html',
+        html = pypandoc.convert_text(note_data['text'], 'html',
                                 format=note_data['format'])
         return html + extra_data
 
@@ -328,20 +339,20 @@ class ZoteroBackend(object):
         :param item_id:     ID/key of the item to create the note for
         :param note_text:   Text of the note
         """
-        note = self._zot.item_template('note')
-        note_data = {'format': self.note_format,
-                     'text': note_text,
-                     'version': self._zot.last_modified_version(limit=1)+2}
-        note['note'] = self._make_note_html(note_data)
         try:
-            self._zot.create_items([note], item_id)
-        except Exception as e:
-            self._logger.error(e)
-            with open("note_backup.txt", "w", encoding='utf-8') as fp:
-                fp.write(note_data['text'])
-            self._logger.warn(
-                "Could not upload note to Zotero. You can find the note "
-                "markup in 'note_backup.txt' in the current directory")
+            note = self._zot.item_template('note')
+            note_data = {'format': self.note_format,
+                         'text': note_text,
+                         'version': self._zot.last_modified_version(limit=1)+2}
+            note['note'] = self._make_note_html(note_data)
+            response = self._zot.create_items([note], item_id)
+            if response.get('failed') or '0' not in response.get('successful', {}):
+                raise ValueError('Zotero did not confirm note creation')
+        except Exception:
+            fd, backup = tempfile.mkstemp(prefix='zotcli-note-', suffix='.txt')
+            with os.fdopen(fd, "w", encoding='utf-8') as fp:
+                fp.write(note_text)
+            raise click.ClickException('Could not create note. Backup: {}'.format(backup)) from None
 
     def save_note(self, note):
         """ Update an existing note.
@@ -349,14 +360,12 @@ class ZoteroBackend(object):
         :param note:        The updated note
         """
         raw_data = note['data']['note']
-        raw_data['version'] += 1
-        note['data']['note'] = self._make_note_html(raw_data)
         try:
-            self._zot.update_item(note)
-        except Exception as e:
-            self._logger.error(e)
-            with open("note_backup.txt", "w", encoding='utf-8') as fp:
+            raw_data['version'] += 1
+            note['data']['note'] = self._make_note_html(raw_data)
+            self._zot.update_item(note).raise_for_status()
+        except Exception:
+            fd, backup = tempfile.mkstemp(prefix='zotcli-note-', suffix='.txt')
+            with os.fdopen(fd, "w", encoding='utf-8') as fp:
                 fp.write(raw_data['text'])
-            self._logger.warn(
-                "Could not upload note to Zotero. You can find the note "
-                "markup in 'note_backup.txt' in the current directory")
+            raise click.ClickException('Could not update note. Backup: {}'.format(backup)) from None

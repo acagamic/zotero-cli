@@ -10,12 +10,11 @@ setup(
     packages=find_packages(),
     include_package_data=True,
     install_requires=[
-        "setuptools-git",
-        "Click >= 6.6",
-        "pypandoc >= 1.1.3",
-        "Pyzotero >= 1.2.11",
-        "pathlib >= 1.0.1",
-        "rauth >= 0.7.2"],
+        "Click >= 8.1, < 9",
+        "pypandoc >= 1.13, < 2",
+        "Pyzotero >= 1.5, < 2",
+        "keyring >= 25, < 26",
+        "requests >= 2.31, < 3"],
     entry_points="""
         [console_scripts]
         zotcli=zotero_cli.cli:cli

@@ -18,7 +18,7 @@ SCHEMA = """
         title       TEXT,
         abstract    TEXT,
         date        TEXT,
-        citekey     TEXT UNIQUE
+        citekey     TEXT
     );
 
     CREATE VIRTUAL TABLE items_idx USING fts4(
@@ -47,16 +47,16 @@ SCHEMA = """
 SEARCH_QUERY = """
     SELECT items.key, creator, title, abstract, date, citekey FROM items JOIN (
         SELECT key FROM items_idx
-        WHERE items_idx MATCH :query) AS idx ON idx.key = items.key
-        LIMIT :limit;
+        WHERE items_idx MATCH ?) AS idx ON idx.key = items.key
+        LIMIT ?;
 """
 INSERT_ITEMS_QUERY = """
     INSERT OR REPLACE INTO items (key, creator, title, abstract, date, citekey)
-        VALUES (:key, :creator, :title, :abstract, :date, :citekey);
+        VALUES (?, ?, ?, ?, ?, ?);
 """
 INSERT_META_QUERY = """
     INSERT OR REPLACE INTO syncinfo (id, last_sync, version)
-        VALUES (0, :last_sync, :version);
+        VALUES (0, ?, ?);
 """
 
 
@@ -117,6 +117,7 @@ class SearchIndex(object):
         :type items:    iterable of :py:class:`zotero_cli.common.Item`
         """
         with self._db as cursor:
+            cursor.execute('DELETE FROM items')
             cursor.executemany(INSERT_ITEMS_QUERY, items)
             cursor.execute(INSERT_META_QUERY, (int(time.time()), version))
 

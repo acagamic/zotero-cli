@@ -55,6 +55,9 @@ def find_storage_directories():
         if zotero_win_dir.exists():
             candidates.append(zotero_win_dir.iterdir())
     elif sys.platform == "darwin":
+        default_storage = home_dir/"Zotero"/"storage"
+        if default_storage.is_dir():
+            yield ('default', default_storage)
         osx_support_dir = home_dir/"Library"/"Application Support"
         zotero_osx_dir = osx_support_dir/"Zotero"/"Profiles"
         if zotero_osx_dir.exists():
@@ -72,16 +75,15 @@ def find_storage_directories():
 
 @click.group(context_settings={'help_option_names': ['-h', '--help']})
 @click.option('--verbose', '-v', is_flag=True)
-@click.option('--api-key', default=None)
 @click.option('--library-id', default=None)
 @click.pass_context
-def cli(ctx, verbose, api_key, library_id):
+def cli(ctx, verbose, library_id):
     """ Command-line access to your Zotero library. """
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     if ctx.invoked_subcommand != 'configure':
         try:
             ctx.obj = ZoteroBackend(
-                api_key, library_id, 'user',
+                None, library_id, 'user',
                 autosync=(ctx.invoked_subcommand != 'sync'))
         except ValueError as e:
             ctx.fail(e.args[0])
@@ -93,25 +95,19 @@ def configure():
     config = {
         'sync_interval': 300
     }
-    generate_key = not click.confirm("Do you already have an API key for "
-                                     "zotero-cli?")
-    if generate_key:
-        (config['api_key'],
-         config['library_id']) = ZoteroBackend.create_api_key()
-    else:
-        config['api_key'] = click.prompt(
-            "Please enter the API key for zotero-cli")
-        config['library_id'] = click.prompt("Please enter your library ID")
+    click.echo('Create a Zotero API key with only the permissions you need.')
+    config['api_key'] = click.prompt('Zotero API key', hide_input=True)
+    config['library_id'] = click.prompt('Zotero library ID')
     sync_method = select(
         [("local", "Local Zotero storage"),
-            ("zotcoud", "Use Zotero file cloud"),
+            ("zotero", "Use Zotero file cloud"),
             ("webdav", "Use WebDAV storage")],
         default=1, required=True,
         prompt="How do you want to access files for reading?")
     if sync_method == "local":
         storage_dirs = tuple(find_storage_directories())
         if storage_dirs:
-            options = [(name, "{} ({})".format(click.style(name, fg="cyan"),
+            options = [(str(path), "{} ({})".format(click.style(name, fg="cyan"),
                                                path))
                        for name, path in storage_dirs]
             config['storage_dir'] = select(
@@ -126,8 +122,7 @@ def configure():
                     "Please enter the path to your Zotero storage directory",
                     default='')
                 if not storage_dir:
-                    storage_dir = None
-                    break
+                    raise click.ClickException('A storage directory is required')
                 elif not os.path.exists(storage_dir):
                     click.echo("Directory does not exist!")
                 elif not re.match(r'.*storage/?', storage_dir):
@@ -144,13 +139,14 @@ def configure():
                 config['webdav_user'] = click.prompt(
                     "Please enter the WebDAV user name")
                 config['webdav_pass'] = click.prompt(
-                    "Please enter the WebDAV password")
+                    "Please enter the WebDAV password", hide_input=True)
             try:
+                ZoteroBackend.validate_webdav_url(config['webdav_path'])
                 test_resp = requests.options(
                     config['webdav_path'],
                     auth=(config['webdav_user'],
-                          config['webdav_pass']))
-            except requests.ConnectionError:
+                          config['webdav_pass']), timeout=30, allow_redirects=False)
+            except (requests.RequestException, ValueError):
                 click.echo("Invalid WebDAV URL, could not reach server.")
                 config['webdav_path'] = None
                 continue
@@ -301,7 +297,7 @@ def export_note(ctx, item_id, note_num, output):
     except ValueError as e:
         ctx.fail(e.args[0])
     note = pick_note(ctx, ctx.obj, item_id, note_num)
-    output.write(note['data']['note']['text'].encode('utf8'))
+    output.write(note['data']['note']['text'])
 
 
 def pick_note(ctx, zot, item_id, note_num=None):
@@ -311,7 +307,7 @@ def pick_note(ctx, zot, item_id, note_num=None):
     if note_num is None:
         if len(notes) > 1:
             note = select(
-                [(n, re.sub("[^\w]", " ",
+                [(n, re.sub(r"[^\w]", " ",
                             n['data']['note']['text'].split('\n')[0]))
                  for n in notes])
         else:

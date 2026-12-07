@@ -1,72 +1,54 @@
 # zotero-cli
 
-[![asciicast](http://asciinema.org/a/17n8da33w2gj67pyfwegfmfns.png)](https://asciinema.org/a/17n8da33w2gj67pyfwegfmfns)
+A command-line client for Zotero. This project is a security-focused fork of [jbaiter/zotero-cli](https://github.com/jbaiter/zotero-cli). It retains the original MIT licence and history.
 
-A simple command-line interface for the Zotero API.
+**Status:** The fork has local tests, but its current Zotero API integration has not yet been verified against a live account. Back up your library before you test note edits.
 
-Currently the following features are supported:
+## Requirements
 
-- Search for items in the library
-- Add/Edit notes for existing items
-- Launch reader application for item attachments
-- Edit notes with a text editor of your choice in any format supported by
-  pandoc (markdown, reStructuredText, etc.)
+- Python 3.9 or newer
+- [Pandoc](https://pandoc.org/installing.html), available on your PATH
+- A supported system keyring, such as macOS Keychain
+- A Zotero API key and user library ID
 
+On macOS, install Pandoc with `brew install pandoc`. Install this fork in an isolated environment:
 
-## Installation
-`zotero-cli` can be trivially installed from PyPi with `pip`:
-
-```
-$ pip install zotero-cli
+```sh
+uv tool install 'git+https://github.com/acagamic/zotero-cli.git@security-modernization'
 ```
 
-If you want to try the bleeding-edge version:
+## Configure
 
-```
-$ pip install git+git://github.com/jbaiter/zotero-cli.git@master
-```
+Create a key at <https://www.zotero.org/settings/keys/new>. Give it only the permissions you need. A read-only key supports search and reading. Note creation and editing require write access. Do not paste the key into shell commands or share it in chat.
 
-## Usage
-
-To change the editor on *nix systems, set the `VISUAL` environment variable.
-
-If you want to use a markup format other than pandoc's `markdown`, edit
-the configuration file under `~/.config/zotcli/config.ini` and set the
-`note_format` field to your desired value (as seen in `pandoc --help`).
-
-First, perform the initial configuration to generate an API key for the
-application:
-```
-$ zotcli configure
+```sh
+zotcli configure
 ```
 
-Search for an item:
-```
-$ zotcli query "deep learning"
-[F5R83K6P] Goodfellow et al.: Deep Learning
-```
-Query strings with whitespace must be enclosed in quotes. For details on the
-supported syntax, consult the [SQLite FTS documentation](https://www.sqlite.org/fts3.html#section_3).
-Briefly, supported are `AND`/`OR`/`NOT` operators and prefix-search via the Kleene
-operator (e.g. `pref*`).
+The CLI hides the key and WebDAV password prompts. It stores those secrets in your configured system keyring, not in the configuration file. Confirm that your keyring backend is trusted. WebDAV requires HTTPS and does not follow redirects. Configuration also builds a local index, so it contacts Zotero and stores library metadata locally.
 
-Read an item's attachment:
-```
-$ zotcli read "deep learning"
-# Will launch the default PDF viewer with the item's first PDF attachment
+The original version stored credentials in plaintext. If you used it, revoke the old Zotero key and any exposed WebDAV password. Remove the old secrets from the configuration file before use. This fork rejects legacy plaintext configuration instead of silently importing it. The configuration file location depends on your operating system; on macOS, look under `~/Library/Application Support/zotcli/`.
+
+## Commands
+
+```sh
+zotcli --help
+zotcli sync
+zotcli query "deep learning"
+zotcli read "deep learning"
+zotcli add-note "deep learning"
+zotcli edit-note ITEMKEY
+zotcli export-note ITEMKEY
 ```
 
-Add a new note to an item using either the item's ID or a query string to
-locate it:
-```
-$ zotcli add-note "deep learning"
-# Edit note in editor, save and it will be added to the library
-```
-If more than one item is found for the query string, you will be prompted which
-one to use.
+Set `VISUAL` to choose your editor. Notes use Pandoc for conversion. The `read --with-note`, `add-note`, and `edit-note` commands can change your Zotero library. If a note upload fails, the CLI writes a private, uniquely named temporary backup and reports its location. Remove that file when you no longer need it.
 
-Edit an existing note (you can use a query string instead of an ID, too):
+## Development
+
+```sh
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -e . pytest
+.venv/bin/python -m pytest
 ```
-$ zotcli edit-note F5R83K6P
-# Edit note in editor, save and it will be updated in the library
-```
+
+Tests use synthetic data. They do not verify a real Zotero account, WebDAV server, or Keychain interaction.
