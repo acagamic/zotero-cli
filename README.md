@@ -9,7 +9,7 @@ A command-line client for Zotero. This project is a security-focused fork of [jb
 - Python 3.9 or newer
 - [Pandoc](https://pandoc.org/installing.html), available on your PATH
 - A supported system keyring, such as macOS Keychain
-- A Zotero API key and user library ID
+- A Zotero API key
 
 On macOS, install Pandoc with `brew install pandoc`. Install this fork in an isolated environment:
 
@@ -25,7 +25,7 @@ Create a key at <https://www.zotero.org/settings/keys/new>. Give it only the per
 zotcli configure
 ```
 
-The CLI hides the key and WebDAV password prompts. It stores those secrets in your configured system keyring, not in the configuration file. Confirm that your keyring backend is trusted. WebDAV requires HTTPS and does not follow redirects. Configuration also builds a local index, so it contacts Zotero and stores library metadata locally.
+The CLI hides the key and WebDAV password prompts. It stores those secrets in your configured system keyring, not in the configuration file. After you enter the API key, select your personal library or a group library from the list. The CLI retrieves the library ID for you. WebDAV requires HTTPS and does not follow redirects. Configuration also builds a local index, so it contacts Zotero and stores library metadata locally.
 
 The original version stored credentials in plaintext. If you used it, revoke the old Zotero key and any exposed WebDAV password. Remove the old secrets from the configuration file before use. This fork rejects legacy plaintext configuration instead of silently importing it. The configuration file location depends on your operating system; on macOS, look under `~/Library/Application Support/zotcli/`.
 

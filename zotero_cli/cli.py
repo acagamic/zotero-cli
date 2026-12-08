@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sys
+from urllib.parse import urlsplit
 
 import click
 import pathlib
@@ -20,6 +21,53 @@ EXTENSION_MAP = {
 
 ID_PAT = re.compile(r'[A-Z0-9]{8}')
 PROFILE_PAT = re.compile(r'([a-z0-9]{8})\.(.*)')
+API_ROOT = 'https://api.zotero.org'
+
+
+def discover_libraries(api_key):
+    """List libraries without including credentials in URLs or error output."""
+    headers = {'Zotero-API-Key': api_key, 'Zotero-API-Version': '3'}
+
+    def fetch(url):
+        try:
+            response = requests.get(url, headers=headers, timeout=30, allow_redirects=False)
+            if response.status_code != 200:
+                raise click.ClickException('Zotero could not list libraries (HTTP {}). Check the API key and its permissions.'.format(response.status_code))
+            return response, response.json()
+        except (requests.RequestException, ValueError):
+            raise click.ClickException('Could not contact Zotero or read its response. Check your connection and try again.') from None
+
+    _, info = fetch(API_ROOT + '/keys/current')
+    if not isinstance(info, dict) or not str(info.get('userID', '')).isdigit():
+        raise click.ClickException('Zotero returned an invalid account response.')
+    user_id = str(info['userID'])
+    username = ''.join(c for c in str(info.get('username') or 'Personal library') if c.isprintable())
+    choices = []
+    if info.get('access', {}).get('user', {}).get('library'):
+        choices.append((('user', user_id), 'Personal library — {}'.format(username)))
+
+    path = '/users/{}/groups'.format(user_id)
+    url = API_ROOT + path
+    seen = set()
+    while url:
+        parsed = urlsplit(url)
+        if parsed.scheme != 'https' or parsed.netloc != 'api.zotero.org' or parsed.path != path or url in seen:
+            raise click.ClickException('Zotero returned an invalid group pagination link.')
+        seen.add(url)
+        response, groups = fetch(url)
+        if not isinstance(groups, list):
+            raise click.ClickException('Zotero returned an invalid group list.')
+        for group in groups:
+            group_id = str(group.get('id', ''))
+            data = group.get('data', {})
+            if not group_id.isdigit() or not isinstance(data, dict):
+                raise click.ClickException('Zotero returned invalid group information.')
+            name = ''.join(c for c in str(data.get('name') or 'Unnamed group') if c.isprintable())
+            choices.append((('group', group_id), 'Group library — {}'.format(name)))
+        url = response.links.get('next', {}).get('url')
+    if not choices:
+        raise click.ClickException('The API key has no available libraries. Check its permissions.')
+    return choices
 
 
 def get_extension(pandoc_fmt):
@@ -83,7 +131,7 @@ def cli(ctx, verbose, library_id):
     if ctx.invoked_subcommand != 'configure':
         try:
             ctx.obj = ZoteroBackend(
-                None, library_id, 'user',
+                None, library_id, None,
                 autosync=(ctx.invoked_subcommand != 'sync'))
         except ValueError as e:
             ctx.fail(e.args[0])
@@ -97,7 +145,9 @@ def configure():
     }
     click.echo('Create a Zotero API key with only the permissions you need.')
     config['api_key'] = click.prompt('Zotero API key', hide_input=True)
-    config['library_id'] = click.prompt('Zotero library ID')
+    libraries = discover_libraries(config['api_key'])
+    config['library_type'], config['library_id'] = select(
+        libraries, prompt='Select a Zotero library')
     sync_method = select(
         [("local", "Local Zotero storage"),
             ("zotero", "Use Zotero file cloud"),
@@ -171,7 +221,7 @@ def configure():
                                    default=markup_formats.index('markdown'),
                                    prompt="Select markup format for notes")
     save_config(config)
-    zot = ZoteroBackend(config['api_key'], config['library_id'], 'user')
+    zot = ZoteroBackend(config['api_key'], config['library_id'], config['library_type'])
     click.echo("Initializing local index...")
     num_synced = zot.synchronize()
     click.echo("Synchronized {} items.".format(num_synced))

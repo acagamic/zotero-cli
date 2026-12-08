@@ -93,7 +93,7 @@ class ZoteroBackend(object):
             raise ValueError('WebDAV URL must use HTTPS and must not contain credentials.')
 
 
-    def __init__(self, api_key=None, library_id=None, library_type='user',
+    def __init__(self, api_key=None, library_id=None, library_type=None,
                  autosync=False):
         """ Service class for communicating with the Zotero API.
 
@@ -113,6 +113,9 @@ class ZoteroBackend(object):
 
         api_key = api_key or self.config.get('zotcli.api_key')
         library_id = library_id or self.config.get('zotcli.library_id')
+        library_type = library_type or self.config.get('zotcli.library_type', 'user')
+        if library_type not in ('user', 'group'):
+            raise ValueError('Invalid Zotero library type.')
 
         if not api_key or not library_id:
             raise ValueError(
