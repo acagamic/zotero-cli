@@ -171,13 +171,9 @@ class ZoteroBackend(object):
         if limit:
             query_args['limit'] = limit
         query_fn = self._zot.items if recursive else self._zot.top
-        # NOTE: Normally we'd use the makeiter method of Zotero, but it seems
-        #       to be broken at the moment, thus we call .follow ourselves
         items = query_fn(**query_args)
-        last_url = self._zot.links.get('last')
-        if last_url:
-            while self._zot.links['self'] != last_url:
-                items.extend(self._zot.follow())
+        while self._zot.links and self._zot.links.get('next'):
+            items.extend(self._zot.follow())
         for it in items:
             matches = CITEKEY_PAT.finditer(it['data'].get('extra', ''))
             citekey = next((m.group(1) for m in matches), None)
